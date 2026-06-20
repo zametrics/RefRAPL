@@ -121,7 +121,10 @@ enum hrtimer_restart timer_callback(struct hrtimer *timer)
     measurements[mindex].pkg = native_read_msr(0x611);
     measurements[mindex].pp0 = native_read_msr(0x639);
     measurements[mindex].pp1 = native_read_msr(0x641);
-    measurements[mindex].dram = native_read_msr(0x619);
+
+    // DRAM (0x619) read disabled: no real DRAM domain on this CPU (i5-13500H);
+    // raw native_read_msr on a not-present MSR is undocumented and can fault the CPU.
+    measurements[mindex].dram = 0;
 
     // send message to dmseg every ms when debugging: TODO ifdef this
     // printk(KERN_INFO "timer fire: %lu pkg: %llu, %i pp0: %llu, %i pp1: %llu, %i dram: %llu, %i", 
