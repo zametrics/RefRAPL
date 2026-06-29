@@ -7,15 +7,15 @@ pkgs.stdenv.mkDerivation rec {
   src = ./src;
 
   # Use kernel headers from nixpkgs
-  nativeBuildInputs = pkgs.linuxPackages.kernel.moduleBuildDependencies;
+  nativeBuildInputs = pkgs.linuxPackages_latest.kernel.moduleBuildDependencies;
 
   makeFlags = [
-    "KERNEL_SRC=${pkgs.linuxPackages.kernel.dev}/lib/modules/${pkgs.linuxPackages.kernel.modDirVersion}/build"
+    "KERNEL_SRC=${pkgs.linuxPackages_latest.kernel.dev}/lib/modules/${pkgs.linuxPackages_latest.kernel.modDirVersion}/build"
   ];
 
   installPhase = ''
-    mkdir -p $out/lib/modules/${pkgs.linuxPackages.kernel.modDirVersion}/extra
-    cp rapl_ref_mod.ko $out/lib/modules/${pkgs.linuxPackages.kernel.modDirVersion}/extra/
+    mkdir -p $out/lib/modules/${pkgs.linuxPackages_latest.kernel.modDirVersion}/extra
+    cp rapl_ref_mod.ko $out/lib/modules/${pkgs.linuxPackages_latest.kernel.modDirVersion}/extra/
   '';
 
   meta = {
