@@ -13,6 +13,12 @@
 #include <linux/hrtimer.h>
 #include <linux/ktime.h>
 
+
+// Used for sysfs and kobject creation
+#include <linux/sysfs.h>
+#include <linux/kobject.h>
+#include <linux/string.h>
+
 /*
     Kernel Mod that sends the 2000 most recent rapl values to a proc file
     based on the tutorial here https://medium.com/dvt-engineering/how-to-write-your-first-linux-kernel-module-cf284408beeb
@@ -52,8 +58,11 @@ MODULE_LICENSE("GPL");
 
 // allocted here to avoid repated allocations on stack frames
 char out_buff[OUT_BUFF_SIZE];
+static size_t cached_len;
 
 static struct proc_dir_entry* proc_entry;
+static struct kobject *rapl_ref_kobj; // sys/kernel/rapl_ref folder object
+
 static ssize_t custom_read(struct file* file, char __user* user_buffer, size_t count, loff_t* offset)
 {
     printk(KERN_INFO "printing meas");
@@ -79,6 +88,59 @@ static ssize_t custom_read(struct file* file, char __user* user_buffer, size_t c
     *offset = mess_length; 
     return mess_length;
 }
+
+static ssize_t rapl_ref_bin_read(struct file *filp,
+                                 struct kobject *kobj,
+                                 const struct bin_attribute *attr,
+                                 char *buf,
+                                 loff_t off,
+                                 size_t count)
+{
+    int place = 0;
+    size_t bytes_to_copy;
+
+    if (off == 0) {
+        printk(KERN_INFO "printing sysfs meas");
+
+        place += scnprintf(out_buff + place, OUT_BUFF_SIZE - place,
+                           "ts, pkg, pp0, pp1, dram\n");
+
+        for (int i = 0; i < MEAS_NUM; ++i) {
+            place += scnprintf(out_buff + place, OUT_BUFF_SIZE - place,
+                               "%llx,%llx,%llx,%llx,%llx\n",
+                               measurements[i].ms_timestamp,
+                               measurements[i].pkg,
+                               measurements[i].pp0,
+                               measurements[i].pp1,
+                               measurements[i].dram);
+        }
+
+        cached_len = place;
+    }
+
+    if (off >= cached_len)
+        return 0;
+
+    bytes_to_copy = cached_len - off;
+
+    if (bytes_to_copy > count)
+        bytes_to_copy = count;
+
+    memcpy(buf, out_buff + off, bytes_to_copy);
+
+    return bytes_to_copy;
+}
+
+static struct bin_attribute rapl_ref_bin_attr = {
+    .attr = {
+        .name = "rapl_ref",
+        .mode = 0444,
+    },
+    .size = OUT_BUFF_SIZE,
+    .read = rapl_ref_bin_read,
+};
+
+
 
 static struct proc_ops pops = {
     .proc_read = custom_read
@@ -142,10 +204,30 @@ enum hrtimer_restart timer_callback(struct hrtimer *timer)
 
 // Custom init and exit methods
 static int __init custom_init(void) {
-    proc_entry = proc_create("rapl_ref", 0666, NULL, &pops);
+    int err;
+
+    //proc_entry = proc_create("rapl_ref", 0666, NULL, &pops);
     proc_entry1 = proc_create("rapl_ref_dump", 0666, NULL, &pops1);
 
+    rapl_ref_kobj = kobject_create_and_add("rapl_ref", kernel_kobj);
+    if (!rapl_ref_kobj) {
+        printk(KERN_INFO "failed to create rapl_ref sysfs kobject\n");
+        // proc_remove(proc_entry);
+        proc_remove(proc_entry1);
+        return -ENOMEM;
+    }
+
+    err = sysfs_create_bin_file(rapl_ref_kobj, &rapl_ref_bin_attr);
+    if (err) {
+        printk(KERN_INFO "failed to create rapl_ref sysfs file\n");
+        kobject_put(rapl_ref_kobj);
+        // proc_remove(proc_entry);
+        proc_remove(proc_entry1);
+        return err;
+    }
+
     interval = ktime_set(0, 1e6); // 1ms = 1,000,000 ns
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
     hrtimer_setup(&sampler, timer_callback, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 #else
@@ -161,7 +243,10 @@ static int __init custom_init(void) {
 static void __exit custom_exit(void) {
     printk(KERN_INFO "rapl_ref_mod exit");
     
-    proc_remove(proc_entry);
+    sysfs_remove_bin_file(rapl_ref_kobj, &rapl_ref_bin_attr);
+    kobject_put(rapl_ref_kobj);
+
+    // proc_remove(proc_entry);
     proc_remove(proc_entry1);
     
     hrtimer_cancel(&sampler);
