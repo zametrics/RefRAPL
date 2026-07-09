@@ -89,6 +89,29 @@ static ssize_t custom_read(struct file* file, char __user* user_buffer, size_t c
     return mess_length;
 }
 
+/*
+ * This function is called by sysfs when userspace reads:
+ *
+ *     /sys/kernel/rapl_ref/rapl_ref
+ *
+ * Example userspace command:
+ *
+ *     cat /sys/kernel/rapl_ref/rapl_ref
+ *
+ * The job of this function is:
+ *
+ * 1. Convert the binary measurement array "measurements[]" into readable text.
+ * 2. Store that text in the global buffer "out_buff".
+ * 3. Copy the requested part of "out_buff" into the sysfs buffer "buf".
+ *
+ * Because sysfs may read large files in multiple chunks, this function receives:
+ *
+ *     off   = where this read starts inside the file
+ *     count = maximum number of bytes sysfs wants this time
+ *
+ * The function must return the number of bytes copied.
+ * Returning 0 means "end of file".
+ */
 static ssize_t rapl_ref_bin_read(struct file *filp,
                                  struct kobject *kobj,
                                  const struct bin_attribute *attr,
@@ -96,16 +119,98 @@ static ssize_t rapl_ref_bin_read(struct file *filp,
                                  loff_t off,
                                  size_t count)
 {
+    /*
+     * "place" tracks the current write position inside "out_buff".
+     *
+     * Example:
+     *
+     *     place = 0
+     *
+     * means the next text should be written at the beginning of "out_buff".
+     *
+     * After writing the header, "place" moves forward.
+     * After each measurement row, "place" moves forward again.
+     */
     int place = 0;
+
+    /*
+     * This will later store how many bytes we should copy into "buf"
+     * for this particular read call.
+     *
+     * We cannot always copy the whole file, because sysfs may only ask
+     * for a limited number of bytes in "count" - 4kb max? 
+     */
     size_t bytes_to_copy;
 
+    /*
+     * "off" is the read offset.
+     *
+     * off == 0 means userspace is starting to read the file from the beginning.
+     *
+     * We only rebuild the text output when off == 0.
+     *
+     * Why?
+     *
+     * Because sysfs may read the file in chunks:
+     *
+     *     first call:  off = 0
+     *     second call: off = 4096
+     *     third call:  off = 8192
+     *
+     * If we rebuilt "out_buff" on every call, the timer could update
+     * "measurements[]" between chunks. Then userspace might receive a mixed
+     * output: first chunk from old measurements, second chunk from new ones.
+     *
+     * So we build one text snapshot at off == 0, then reuse it for later chunks.
+     */
     if (off == 0) {
+
         printk(KERN_INFO "printing sysfs meas");
 
+        /*
+         * Write the CSV header line into "out_buff".
+         *
+         * "out_buff + place" means:
+         *
+         *     start writing at position "place" inside "out_buff"
+         *
+         * Since place is 0 here, this writes at the beginning.
+         *
+         * "OUT_BUFF_SIZE - place" means:
+         *
+         *     how much free space is still available in "out_buff"
+         *
+         * "scnprintf()" writes formatted text safely and returns how many
+         * characters it actually wrote.
+         *
+         * "place += ..." moves "place" forward so the next write appends
+         * after the header instead of overwriting it.
+         */
         place += scnprintf(out_buff + place, OUT_BUFF_SIZE - place,
                            "ts, pkg, pp0, pp1, dram\n");
 
+        /*
+         * Write one text row for each stored measurement.
+         *
+         * MEAS_NUM is 128, so this loop prints:
+         *
+         *     measurements[0]
+         *     measurements[1]
+         *     ...
+         *     measurements[127]
+         */
         for (int i = 0; i < MEAS_NUM; ++i) {
+            /*
+             * Append one measurement row to "out_buff".
+             *
+             * Format:
+
+             *     timestamp,pkg,pp0,pp1,dram
+             *
+             * "%llx" prints a value in hexadecimal.
+
+             *
+             */
             place += scnprintf(out_buff + place, OUT_BUFF_SIZE - place,
                                "%llx,%llx,%llx,%llx,%llx\n",
                                measurements[i].ms_timestamp,
@@ -115,31 +220,181 @@ static ssize_t rapl_ref_bin_read(struct file *filp,
                                measurements[i].dram);
         }
 
+        /*
+         * After writing the header and all measurement rows, "place" now equals
+         * the number of valid bytes inside "out_buff".
+         *
+         * "out_buff" may be larger than the actual text.
+         *
+         * Example:
+         *
+         *     OUT_BUFF_SIZE = 11223
+         *     actual text   = 2072 bytes
+         *
+         * So we store the real text length in "cached_len".
+         *
+         * Later read calls use "cached_len" to know where the output ends.
+         */
         cached_len = place;
     }
 
+    /*
+     * If userspace asks to read starting at or after the end of the text,
+     * return 0.
+     *
+     * In a Linux read function, returning 0 means:
+     *
+     *     end of file
+     *
+     * This tells programs like "cat" that there is nothing more to read.
+     */
     if (off >= cached_len)
         return 0;
 
+    /*
+     * Calculate how many bytes remain from the requested offset to the end
+     * of the cached output.
+     *
+     * Example:
+     *
+     *     cached_len = 2072
+     *     off        = 1000
+     *
+     * Then:
+     *
+     *     bytes_to_copy = 1072
+     */ 
     bytes_to_copy = cached_len - off;
 
+    /*
+     * Do not copy more bytes than sysfs requested.
+     *
+     * "count" is the maximum number of bytes sysfs wants in this call.
+     *
+     * So the final amount copied should be the smaller of:
+     *
+     *     bytes left in the file
+     *     bytes requested by sysfs
+     */
     if (bytes_to_copy > count)
         bytes_to_copy = count;
 
+    /*
+     * Copy the requested chunk of text into the sysfs-provided buffer.
+     *
+     * Source:
+     *
+     *     out_buff + off
+     *
+     * means:
+     *
+     *     start copying from byte "off" inside "out_buff"
+     *
+     * Destination:
+     *
+     *     buf
+     *
+     * This is a kernel buffer provided by sysfs.
+     *
+     * Because "buf" is already a kernel buffer, we use "memcpy()".
+     * We do not need "copy_to_user()" here.
+     */
     memcpy(buf, out_buff + off, bytes_to_copy);
 
+    /*
+     * Tell sysfs how many bytes we copied.
+     *
+     * Sysfs then passes those bytes back to userspace.
+     */
     return bytes_to_copy;
 }
 
+/*
+ * This struct describes the sysfs file we want to create.
+ *
+ * It does not create the file by itself.
+ *
+ * Later, this is passed to:
+ *
+ *     sysfs_create_bin_file(rapl_ref_kobj, &rapl_ref_bin_attr);
+ *
+ * That call actually creates:
+ *
+ *     /sys/kernel/rapl_ref/rapl_ref
+ */
 static struct bin_attribute rapl_ref_bin_attr = {
+    /*
+     * ".attr" contains the normal sysfs attribute information:
+     *
+     *     name
+     *     permissions
+     */
     .attr = {
+        /*
+         * The filename inside the sysfs folder.
+         *
+         * Folder:
+         *
+         *     /sys/kernel/rapl_ref
+         *
+         * File name:
+         *
+         *     rapl_ref
+         *
+         * Full path:
+         *
+         *     /sys/kernel/rapl_ref/rapl_ref
+         */
         .name = "rapl_ref",
+
+        /*
+         * File permissions.
+         *
+         * 0444 means read-only for everyone:
+         *
+         *     owner: read
+         *     group: read
+         *     other: read
+         *
+         * In "ls -l", this looks like:
+         *
+         *     -r--r--r--
+         *
+         * So users can do:
+         *
+         *     cat /sys/kernel/rapl_ref/rapl_ref
+         *
+         * but they cannot write to the file.
+         */
         .mode = 0444,
     },
+
+    /*
+     * Maximum possible size of this sysfs binary attribute.
+     *
+     * OUT_BUFF_SIZE is large enough to hold:
+     *
+     *     one header line
+     *     MEAS_NUM measurement lines
+     *
+     * The actual current length is stored separately in "cached_len".
+     */
     .size = OUT_BUFF_SIZE,
+
+    /*
+     * Read callback.
+     *
+     * This tells sysfs:
+     *
+     *     when userspace reads this file,
+     *     call rapl_ref_bin_read()
+     *
+     * This is a function pointer.
+     * We are not calling the function here.
+     * We are giving the kernel the function to call later.
+     */
     .read = rapl_ref_bin_read,
 };
-
 
 
 static struct proc_ops pops = {
